@@ -111,7 +111,13 @@ cat transcript-status.json
 
 If the status is `missing-captions-and-no-whisper-fallback`, the source had no selected captions and local Whisper was not configured.
 
-Configure Whisper only if desired/approved, then rebuild into a clean output directory.
+For a build that stopped at transcript acquisition, keep the failed directory. Confirm that the original URL matches the source recorded in its source.json. Set ORIGINAL_URL to that URL and FAILED_PACK to the failed directory. If you use the optional local Whisper fallback, configure it before resuming.
+
+```bash
+reasonpack resume "$ORIGINAL_URL" "$FAILED_PACK" && reasonpack verify "$FAILED_PACK"
+```
+
+Resume reuses video.mp4 and audio.m4a. It also requires nonempty source.json and ffprobe.json. A missing prerequisite returns 33. If a required member is missing, preserve the partial directory and use a separate output directory for a fresh build. Use resume only on the intended failed build because it writes transcript and manifest files in place.
 
 ### `whisper INVALID CONFIGURATION`
 
