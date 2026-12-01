@@ -174,8 +174,8 @@
     },
     {
       "path": "docs/TROUBLESHOOTING.md",
-      "bytes": 7725,
-      "sha256": "626d4dbe58c537a3fabdf87001bd0cfe762067a1374285b47f837f58af8d1009"
+      "bytes": 8267,
+      "sha256": "4d255868a74ecf4765d702c954ed0637719132a3f1952d5d5565668437fef155"
     },
     {
       "path": "docs/USER_GUIDE.md",
@@ -194,8 +194,8 @@
     },
     {
       "path": "documentation.html",
-      "bytes": 135327,
-      "sha256": "1e36dcd61510a989541f079abed15be1ae710af5ee12a6f87bd3653e57a3bd29"
+      "bytes": 135939,
+      "sha256": "4013d4e887c87988c05e1fe9d55e7f1b50332b5327ce6847b1587fb62e42f0e8"
     },
     {
       "path": "examples/README.md",

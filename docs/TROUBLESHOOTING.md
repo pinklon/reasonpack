@@ -111,13 +111,19 @@ cat transcript-status.json
 
 If the status is `missing-captions-and-no-whisper-fallback`, the source had no selected captions and local Whisper was not configured.
 
-For a build that stopped at transcript acquisition, keep the failed directory. Confirm that the original URL matches the source recorded in its source.json. Set ORIGINAL_URL to that URL and FAILED_PACK to the failed directory. If you use the optional local Whisper fallback, configure it before resuming.
+Verify the original URL against the failed acquisition record and the video identity in source.json yourself. Resume checks that its URL is allowed but does not compare it with the captured source. If the identity is uncertain, stop. Set ORIGINAL_URL to the verified URL and FAILED_PACK to the absolute path of the failed directory.
+
+Resume can delete the selected original source.* download (excluding source.json), transcript scratch files and extra captions before final verification. A failed verification does not restore those bytes. When preservation matters, keep the original untouched and resume on a complete independent copy in a private directory outside the original. This example assumes regular files. Resolve any symbolic links into independent files in the copy before running resume.
 
 ```bash
-reasonpack resume "$ORIGINAL_URL" "$FAILED_PACK" && reasonpack verify "$FAILED_PACK"
+: "${FAILED_PACK:?set the failed directory}" "${ORIGINAL_URL:?set the verified URL}" &&
+RECOVERY_COPY=$(mktemp -d) &&
+  cp -Rp "$FAILED_PACK/." "$RECOVERY_COPY/" &&
+  reasonpack resume "$ORIGINAL_URL" "$RECOVERY_COPY" &&
+  reasonpack verify "$RECOVERY_COPY"
 ```
 
-Resume reuses video.mp4 and audio.m4a. It also requires nonempty source.json and ffprobe.json. A missing prerequisite returns 33. If a required member is missing, preserve the partial directory and use a separate output directory for a fresh build. Use resume only on the intended failed build because it writes transcript and manifest files in place.
+Resume requires nonempty video.mp4, audio.m4a, source.json and ffprobe.json. Missing input returns 33. If reacquisition is necessary, use a new directory. Configure the optional Whisper fallback before the retry if needed.
 
 ### `whisper INVALID CONFIGURATION`
 
