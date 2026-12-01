@@ -73,6 +73,43 @@ class CompositionTests(unittest.TestCase):
         self.assertEqual((self.bundle/"model-prompt.json").stat().st_mode & 0o777,0o600)
         self.assertEqual(self.prepare().returncode,2)
 
+    def test_local_whisper_cues_reach_composition_with_origin(self):
+        # Keep the fixture on the producer side of the editorial packet boundary.
+        from shutil import copytree
+
+        pack = self.root / "fallback-pack"
+        copytree(ROOT / "examples/sample-reasonpack", pack)
+        vtt = b"WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nAn inferred cue.\n"
+        (pack / "transcript.vtt").write_bytes(vtt)
+        (pack / "transcript-status.json").write_text(json.dumps({
+            "status": "local-whisper-fallback", "timedTranscriptFile": "transcript.vtt"
+        }))
+        manifest_path = pack / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["sourceUrl"] = "https://youtu.be/jNQXAC9IVRw"
+        files = sorted(p for p in pack.iterdir() if p.name not in ("SHA256SUMS.txt", "manifest.json"))
+        manifest["members"] = [{"path": p.name, "bytes": p.stat().st_size,
+                                "sha256": sha256(p.read_bytes()).hexdigest()} for p in files]
+        manifest_path.write_text(json.dumps(manifest))
+        (pack / "SHA256SUMS.txt").write_text("".join(
+            f"{sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in [*files, manifest_path]))
+        packet = self.root / "fallback.json"
+        result = run("editorial-packet.py", "--pack", pack, "--out", packet)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        registry = json.loads(self.registry.read_text())
+        registry["source_manifest_sha256"] = sha256(manifest_path.read_bytes()).hexdigest()
+        self.registry.write_text(json.dumps(registry))
+        self.packet = packet
+        result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.bundle / "model-prompt.json").read_text())["bounded_evidence"]
+        timeline = evidence["source_caption_timeline"]
+        self.assertIsNotNone(timeline, "verified local Whisper cue lost before composition")
+        self.assertEqual(timeline["timing_origin"], "local-whisper-fallback")
+        self.assertEqual(timeline["caption_sha256"], sha256(vtt).hexdigest())
+        self.assertEqual(timeline["navigation_cues"][0]["at"], "00:00:02")
+
+
     def test_caption_navigation_cues_bind_to_model_context(self):
         packet=json.loads(self.packet.read_text())
         timeline={"caption_sha256":"a"*64,"caption_cues_total":2,
