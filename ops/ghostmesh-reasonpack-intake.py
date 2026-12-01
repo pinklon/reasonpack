@@ -7,6 +7,7 @@ Slack remains a surface; the canonical collaboration ledger is the trigger sourc
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -53,45 +54,49 @@ def youtube_urls(text: str) -> list[str]:
 def open_state(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path, timeout=30)
-    con.row_factory = sqlite3.Row
-    con.executescript(
-        """
-        PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS jobs (
-            job_key TEXT PRIMARY KEY,
-            event_id TEXT NOT NULL,
-            source_seq INTEGER NOT NULL,
-            source_url TEXT NOT NULL,
-            slack_channel TEXT,
-            slack_thread_ts TEXT,
-            status TEXT NOT NULL,
-            artifact_path TEXT,
-            receipt_path TEXT,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            error TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS deliveries (
-            job_key TEXT PRIMARY KEY,
-            slack_channel TEXT NOT NULL,
-            slack_thread_ts TEXT NOT NULL,
-            body TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            attempts INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT,
-            updated_at TEXT NOT NULL
-        );
-        """
-    )
-    con.commit()
+    try:
+        con.row_factory = sqlite3.Row
+        con.executescript(
+            """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS jobs (
+                job_key TEXT PRIMARY KEY,
+                event_id TEXT NOT NULL,
+                source_seq INTEGER NOT NULL,
+                source_url TEXT NOT NULL,
+                slack_channel TEXT,
+                slack_thread_ts TEXT,
+                status TEXT NOT NULL,
+                artifact_path TEXT,
+                receipt_path TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deliveries (
+                job_key TEXT PRIMARY KEY,
+                slack_channel TEXT NOT NULL,
+                slack_thread_ts TEXT NOT NULL,
+                body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        con.commit()
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
 def read_new_events(collab_db: Path, state: sqlite3.Connection) -> list[sqlite3.Row]:
     known = {r["event_id"] for r in state.execute("SELECT DISTINCT event_id FROM jobs")}
     uri = f"file:{collab_db}?mode=ro"
-    with sqlite3.connect(uri, uri=True, timeout=30) as con:
+    with closing(sqlite3.connect(uri, uri=True, timeout=30)) as con:
         con.row_factory = sqlite3.Row
         rows = con.execute(
             """
@@ -209,7 +214,8 @@ def queue_delivery(state: sqlite3.Connection, job: sqlite3.Row, body: str) -> No
         """INSERT INTO deliveries(job_key,slack_channel,slack_thread_ts,body,status,updated_at)
            VALUES(?,?,?,?, 'pending',?)
            ON CONFLICT(job_key) DO UPDATE SET
-             body=excluded.body,status='pending',last_error=NULL,updated_at=excluded.updated_at""",
+             body=excluded.body,last_error=NULL,updated_at=excluded.updated_at
+           WHERE deliveries.status='pending'""",
         (job["job_key"], job["slack_channel"], job["slack_thread_ts"], body, utc_now()),
     )
     state.commit()
@@ -242,13 +248,15 @@ def process_one(
     reasonpack: Path,
     output_root: Path,
     receipt_root: Path,
-) -> None:
+) -> bool:
     now = utc_now()
-    state.execute(
-        "UPDATE jobs SET status='running',attempts=attempts+1,updated_at=? WHERE job_key=?",
+    claimed = state.execute(
+        "UPDATE jobs SET status='running',attempts=attempts+1,updated_at=? WHERE job_key=? AND status='queued'",
         (now, job["job_key"]),
     )
     state.commit()
+    if claimed.rowcount != 1:
+        return False
     env = os.environ.copy()
     env["PATH"] = f"/home/ghostmesh/.local/bin:{env.get('PATH','')}"
     env["REASONPACK_ROOT"] = str(output_root)
@@ -281,13 +289,18 @@ def process_one(
     receipt_root.mkdir(parents=True, exist_ok=True)
     receipt_path = receipt_root / f'{job["job_key"]}.json'
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-    state.execute(
-        """UPDATE jobs SET status=?,artifact_path=?,receipt_path=?,error=?,updated_at=?
-           WHERE job_key=?""",
-        (status, str(output) if output else None, str(receipt_path), error[-4000:] if error else None, utc_now(), job["job_key"]),
-    )
-    state.commit()
-    queue_delivery(state, job, format_delivery(receipt))
+    with state:
+        state.execute(
+            """UPDATE jobs SET status=?,artifact_path=?,receipt_path=?,error=?,updated_at=?
+               WHERE job_key=?""",
+            (status, str(output) if output else None, str(receipt_path), error[-4000:] if error else None, utc_now(), job["job_key"]),
+        )
+        queue_delivery(state, job, format_delivery(receipt))
+    return True
+
+
+class DeliveryRejected(RuntimeError):
+    """The provider explicitly rejected the message before accepting it."""
 
 
 def post_slack(token: str, channel: str, thread_ts: str, body: str) -> None:
@@ -300,8 +313,15 @@ def post_slack(token: str, channel: str, thread_ts: str, body: str) -> None:
     )
     with request.urlopen(req, timeout=30) as response:
         result = json.loads(response.read().decode())
-    if not result.get("ok"):
-        raise RuntimeError(f"Slack chat.postMessage failed: {result.get('error','unknown_error')}")
+    if result.get("ok") is False and result.get("error") in {
+        "invalid_auth", "not_authed", "channel_not_found", "not_in_channel", "ratelimited",
+    }:
+        raise DeliveryRejected(result["error"])
+    timestamp = result.get("ts")
+    if (result.get("ok") is not True or result.get("channel") != channel
+            or not isinstance(timestamp, str) or not re.fullmatch(r"[0-9]+\.[0-9]{6}", timestamp)
+            or timestamp == thread_ts):
+        raise RuntimeError("delivery acceptance unconfirmed")
 
 
 def drain_deliveries(state: sqlite3.Connection) -> int:
@@ -309,43 +329,57 @@ def drain_deliveries(state: sqlite3.Connection) -> int:
     if not token:
         return 0
     sent = 0
-    rows = state.execute("SELECT * FROM deliveries WHERE status='pending' ORDER BY updated_at LIMIT 20").fetchall()
+    rows = state.execute("SELECT job_key FROM deliveries WHERE status='pending' ORDER BY updated_at LIMIT 20").fetchall()
     for row in rows:
-        try:
-            post_slack(token, row["slack_channel"], row["slack_thread_ts"], row["body"])
-            state.execute(
-                "UPDATE deliveries SET status='sent',attempts=attempts+1,last_error=NULL,updated_at=? WHERE job_key=?",
+        with state:
+            claim = state.execute(
+                "UPDATE deliveries SET status='sending',attempts=attempts+1,updated_at=? "
+                "WHERE job_key=? AND status='pending' RETURNING slack_channel,slack_thread_ts,body",
                 (utc_now(), row["job_key"]),
-            )
-            sent += 1
+            ).fetchone()
+        if claim is None:
+            continue
+        try:
+            post_slack(token, claim["slack_channel"], claim["slack_thread_ts"], claim["body"])
+        except DeliveryRejected as exc:
+            status, error = "pending", str(exc)
         except Exception as exc:
+            status, error = "delivery_unknown", type(exc).__name__
+        else:
+            status, error = "sent", None
+            sent += 1
+        with state:
             state.execute(
-                "UPDATE deliveries SET attempts=attempts+1,last_error=?,updated_at=? WHERE job_key=?",
-                (f"{type(exc).__name__}: {exc}"[-2000:], utc_now(), row["job_key"]),
+                "UPDATE deliveries SET status=?,last_error=?,updated_at=? "
+                "WHERE job_key=? AND status='sending'", (status, error, utc_now(), row["job_key"]),
             )
-    state.commit()
     return sent
 
 
 def run_once(args: argparse.Namespace) -> dict:
-    state = open_state(Path(args.state_db))
-    events = read_new_events(Path(args.collab_db), state)
-    allowed_actors = {x.strip() for x in args.allowed_actors.split(",") if x.strip()}
-    created = create_jobs(state, events, allowed_actors)
-    pending = state.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY source_seq,created_at").fetchall()
-    processed = 0
-    for job in pending:
-        process_one(
-            state,
-            job,
-            Path(args.reasonpack),
-            Path(args.output_root),
-            Path(args.receipt_root),
-        )
-        processed += 1
-    sent = drain_deliveries(state)
-    counts = {r["status"]: r["n"] for r in state.execute("SELECT status,COUNT(*) n FROM jobs GROUP BY status")}
-    return {"created": created, "processed": processed, "deliveries_sent": sent, "status_counts": counts}
+    with closing(open_state(Path(args.state_db))) as state:
+        events = read_new_events(Path(args.collab_db), state)
+        allowed_actors = {x.strip() for x in args.allowed_actors.split(",") if x.strip()}
+        created = create_jobs(state, events, allowed_actors)
+        pending = state.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY source_seq,created_at").fetchall()
+        processed = 0
+        for job in pending:
+            claimed = process_one(
+                state,
+                job,
+                Path(args.reasonpack),
+                Path(args.output_root),
+                Path(args.receipt_root),
+            )
+            processed += int(claimed)
+        sent = drain_deliveries(state)
+        counts = {r["status"]: r["n"] for r in state.execute("SELECT status,COUNT(*) n FROM jobs GROUP BY status")}
+        delivery_counts = dict(state.execute(
+            "SELECT CASE WHEN status IN ('pending','sending','delivery_unknown','sent','suppressed_test') "
+            "THEN status ELSE 'other' END AS bucket, COUNT(*) FROM deliveries GROUP BY bucket"
+        ))
+        return {"created": created, "processed": processed, "deliveries_sent": sent,
+                "status_counts": counts, "delivery_status_counts": delivery_counts}
 
 
 def main() -> int:
@@ -362,11 +396,15 @@ def main() -> int:
     if not args.daemon:
         print(json.dumps(run_once(args), sort_keys=True))
         return 0
+    previous_holds = {}
     while True:
         try:
             result = run_once(args)
-            if result["created"] or result["processed"] or result["deliveries_sent"]:
+            holds = {status: count for status, count in result["delivery_status_counts"].items()
+                     if status in ("sending", "delivery_unknown", "other")}
+            if result["created"] or result["processed"] or result["deliveries_sent"] or holds != previous_holds:
                 print(json.dumps({"at": utc_now(), **result}, sort_keys=True), flush=True)
+            previous_holds = holds
         except Exception as exc:
             print(json.dumps({"at": utc_now(), "error": f"{type(exc).__name__}: {exc}"}), flush=True)
         time.sleep(max(2, args.poll_seconds))

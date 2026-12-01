@@ -1,0 +1,16 @@
+[Unit]
+Description=GhostMesh legacy ReasonPack inbox intake
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=ghostmesh
+Group=ghostmesh
+WorkingDirectory=/home/ghostmesh
+UMask=0027
+ExecStart=/bin/bash /home/ghostmesh/.local/bin/ghostmesh-reasonpack-intake-foreground
+Restart=always
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target

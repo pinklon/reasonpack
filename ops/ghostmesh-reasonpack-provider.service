@@ -1,0 +1,16 @@
+[Unit]
+Description=Legacy ReasonPack loopback provider
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=ghostmesh
+Group=ghostmesh
+WorkingDirectory=/home/ghostmesh
+UMask=0027
+ExecStart=/bin/bash -euc 'set -o pipefail; if [[ -f /srv/ghostmesh/workspaces/state/ghostmesh-collab/collab.env ]]; then set -a; source /srv/ghostmesh/workspaces/state/ghostmesh-collab/collab.env; set +a; fi; exec /usr/bin/node /home/ghostmesh/.local/share/reasonpack/bgutil-ytdlp-pot-provider/server/build/main.js --host 127.0.0.1 --port 4416 >>/srv/ghostmesh/workspaces/state/reasonpack/bgutil.log 2>&1'
+Restart=always
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target

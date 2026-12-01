@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 027
+
+# Keep the watchdog's shell export semantics, log sink, and worker identity.
+collab_env=/srv/ghostmesh/workspaces/state/ghostmesh-collab/collab.env
+if [[ -f "$collab_env" ]]; then
+  set -a
+  . "$collab_env"
+  set +a
+fi
+
+export PATH="/home/ghostmesh/.local/bin:$PATH"
+export REASONPACK_ROOT=/srv/ghostmesh/workspaces/artifacts/reasonpack
+exec /usr/bin/python3 /home/ghostmesh/.local/bin/ghostmesh-reasonpack-intake --daemon \
+  >>/home/ghostmesh/.local/log/ghostmesh-reasonpack-intake.log 2>&1
